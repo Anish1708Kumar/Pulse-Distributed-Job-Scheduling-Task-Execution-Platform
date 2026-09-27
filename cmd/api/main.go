@@ -10,12 +10,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/reflection"
 
 	"github.com/pulse-scheduler/pulse/internal/api"
 	"github.com/pulse-scheduler/pulse/internal/metrics"
+	"github.com/pulse-scheduler/pulse/internal/queue"
 	"github.com/pulse-scheduler/pulse/internal/store"
 	pulsev1 "github.com/pulse-scheduler/pulse/proto/pulse/v1"
 )
@@ -28,6 +30,7 @@ func main() {
 	httpPort := getEnv("PULSE_HTTP_PORT", "8080")
 	grpcPort := getEnv("PULSE_GRPC_PORT", "9090")
 	dbURL := getEnv("PULSE_DATABASE_URL", "postgres://postgres:postgres@localhost:5432/pulse?sslmode=disable")
+	redisAddr := getEnv("PULSE_REDIS_ADDR", "localhost:6379")
 	migrationsPath := getEnv("PULSE_MIGRATIONS_PATH", "migrations")
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -53,11 +56,26 @@ func main() {
 	}
 	defer st.Close()
 
+	// Redis Queue Broker initialization
+	var q queue.Queue
+	redisClient := redis.NewClient(&redis.Options{Addr: redisAddr})
+	if err := redisClient.Ping(ctx).Err(); err == nil {
+		logger.Info().Str("redis_addr", redisAddr).Msg("Connected to Redis queue broker")
+		q = queue.NewRedisQueue(redisClient, nil)
+	} else {
+		logger.Warn().Err(err).Msg("Redis queue broker unavailable; operating without in-memory queue dispatch")
+	}
+	defer func() {
+		if q != nil {
+			_ = q.Close()
+		}
+	}()
+
 	// Metrics registry
 	appMetrics := metrics.NewMetrics(nil)
 
 	// Build REST HTTP Router
-	httpRouter := api.NewRouter(st, appMetrics, logger)
+	httpRouter := api.NewRouterWithQueue(st, q, appMetrics, logger)
 	httpServer := &http.Server{
 		Addr:         ":" + httpPort,
 		Handler:      httpRouter,
@@ -81,7 +99,11 @@ func main() {
 	}
 
 	grpcServer := grpc.NewServer()
-	pulsev1.RegisterPulseServiceServer(grpcServer, api.NewGRPCServer(st, appMetrics, logger))
+	grpcSrv := api.NewGRPCServer(st, appMetrics, logger)
+	if q != nil {
+		grpcSrv.SetQueue(q)
+	}
+	pulsev1.RegisterPulseServiceServer(grpcServer, grpcSrv)
 	reflection.Register(grpcServer)
 
 	go func() {

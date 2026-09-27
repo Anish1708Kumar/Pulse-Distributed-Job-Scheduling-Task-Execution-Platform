@@ -14,12 +14,14 @@ import (
 	"github.com/pulse-scheduler/pulse/internal/domain"
 	"github.com/pulse-scheduler/pulse/internal/idempotency"
 	"github.com/pulse-scheduler/pulse/internal/metrics"
+	"github.com/pulse-scheduler/pulse/internal/queue"
 	"github.com/pulse-scheduler/pulse/internal/store"
 )
 
 // Handler provides HTTP request handlers for the Pulse REST API.
 type Handler struct {
 	store   store.Store
+	queue   queue.Queue
 	metrics *metrics.Metrics
 	logger  zerolog.Logger
 }
@@ -31,6 +33,11 @@ func NewHandler(st store.Store, met *metrics.Metrics, logger zerolog.Logger) *Ha
 		metrics: met,
 		logger:  logger,
 	}
+}
+
+// SetQueue injects the queue broker.
+func (h *Handler) SetQueue(q queue.Queue) {
+	h.queue = q
 }
 
 // SubmitJobRequest defines the JSON payload for submitting a job.
@@ -104,6 +111,19 @@ func (h *Handler) SubmitJob(w http.ResponseWriter, r *http.Request) {
 		h.logger.Error().Err(err).Str("queue", req.Queue).Msg("failed to persist job")
 		JSONError(w, http.StatusInternalServerError, "failed to submit job: "+err.Error())
 		return
+	}
+
+	// Forward newly created job to Redis queue layer
+	if h.queue != nil && created {
+		if persistedJob.RunAfter.After(time.Now().UTC().Add(100 * time.Millisecond)) {
+			if err := h.queue.EnqueueDelayed(r.Context(), persistedJob); err != nil {
+				h.logger.Error().Err(err).Str("job_id", persistedJob.ID.String()).Msg("Failed to enqueue into delayed set")
+			}
+		} else {
+			if err := h.queue.EnqueueReady(r.Context(), persistedJob); err != nil {
+				h.logger.Error().Err(err).Str("job_id", persistedJob.ID.String()).Msg("Failed to enqueue into ready queue")
+			}
+		}
 	}
 
 	// Update Prometheus metrics

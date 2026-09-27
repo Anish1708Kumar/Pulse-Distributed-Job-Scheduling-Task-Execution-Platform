@@ -9,11 +9,17 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/pulse-scheduler/pulse/internal/metrics"
+	"github.com/pulse-scheduler/pulse/internal/queue"
 	"github.com/pulse-scheduler/pulse/internal/store"
 )
 
 // NewRouter constructs and configures a chi.Mux router for the Pulse REST API.
 func NewRouter(st store.Store, met *metrics.Metrics, logger zerolog.Logger) *chi.Mux {
+	return NewRouterWithQueue(st, nil, met, logger)
+}
+
+// NewRouterWithQueue constructs a chi.Mux router wired with both durable storage and queue broker.
+func NewRouterWithQueue(st store.Store, q queue.Queue, met *metrics.Metrics, logger zerolog.Logger) *chi.Mux {
 	r := chi.NewRouter()
 
 	// Base middleware stack
@@ -38,6 +44,9 @@ func NewRouter(st store.Store, met *metrics.Metrics, logger zerolog.Logger) *chi
 	}
 
 	h := NewHandler(st, met, logger)
+	if q != nil {
+		h.SetQueue(q)
+	}
 
 	// API v1 routes
 	r.Route("/v1", func(r chi.Router) {

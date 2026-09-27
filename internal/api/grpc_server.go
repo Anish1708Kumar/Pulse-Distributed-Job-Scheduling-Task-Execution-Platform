@@ -14,6 +14,7 @@ import (
 	"github.com/pulse-scheduler/pulse/internal/domain"
 	"github.com/pulse-scheduler/pulse/internal/idempotency"
 	"github.com/pulse-scheduler/pulse/internal/metrics"
+	"github.com/pulse-scheduler/pulse/internal/queue"
 	"github.com/pulse-scheduler/pulse/internal/store"
 	pulsev1 "github.com/pulse-scheduler/pulse/proto/pulse/v1"
 )
@@ -22,6 +23,7 @@ import (
 type GRPCServer struct {
 	pulsev1.UnimplementedPulseServiceServer
 	store   store.Store
+	queue   queue.Queue
 	metrics *metrics.Metrics
 	logger  zerolog.Logger
 }
@@ -33,6 +35,11 @@ func NewGRPCServer(st store.Store, met *metrics.Metrics, logger zerolog.Logger) 
 		metrics: met,
 		logger:  logger,
 	}
+}
+
+// SetQueue injects the queue broker.
+func (s *GRPCServer) SetQueue(q queue.Queue) {
+	s.queue = q
 }
 
 // SubmitJob handles gRPC job submission with deduplication semantics.
@@ -74,6 +81,19 @@ func (s *GRPCServer) SubmitJob(ctx context.Context, req *pulsev1.SubmitJobReques
 	if err != nil {
 		s.logger.Error().Err(err).Str("queue", req.Queue).Msg("gRPC SubmitJob failed")
 		return nil, status.Error(codes.Internal, "failed to submit job: "+err.Error())
+	}
+
+	// Forward newly created job to Redis queue layer
+	if s.queue != nil && created {
+		if persisted.RunAfter.After(time.Now().UTC().Add(100 * time.Millisecond)) {
+			if err := s.queue.EnqueueDelayed(ctx, persisted); err != nil {
+				s.logger.Error().Err(err).Str("job_id", persisted.ID.String()).Msg("Failed to enqueue into delayed set via gRPC")
+			}
+		} else {
+			if err := s.queue.EnqueueReady(ctx, persisted); err != nil {
+				s.logger.Error().Err(err).Str("job_id", persisted.ID.String()).Msg("Failed to enqueue into ready queue via gRPC")
+			}
+		}
 	}
 
 	if s.metrics != nil {

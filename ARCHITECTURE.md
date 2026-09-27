@@ -168,3 +168,98 @@ CREATE UNIQUE INDEX idx_jobs_idempotency_key
 - If an attempt fails, `attempt_count` increments.
 - When `attempt_count >= max_retries`, the job moves to `dead_letter_jobs` with the full failure reason and original payload.
 - Operators can inspect dead letters via `GET /v1/dead-letters` and trigger immediate re-queuing via `POST /v1/dead-letters/{job_id}/replay`.
+
+---
+
+## 6. Queue Layer, Priority Scheduling & Leader Election (Phase 2)
+
+### 6.1 Priority Queues & Starvation Avoidance
+
+Pulse partitions each logical queue into 4 distinct physical Redis lists:
+- `pulse:ready:{queue}:critical` (Weight: 8)
+- `pulse:ready:{queue}:high` (Weight: 4)
+- `pulse:ready:{queue}:normal` (Weight: 2)
+- `pulse:ready:{queue}:low` (Weight: 1)
+
+#### The Starvation Problem
+In pure strict-priority scheduling, workers always pop from `critical` until empty, then `high`, and so on. If high-priority jobs arrive at a rate equal to or greater than worker consumption capacity, **low-priority batch jobs are starved forever**.
+
+#### Weighted Round-Robin (WRR) Solution
+Workers maintain per-queue quotas matching the configured weights (`8 : 4 : 2 : 1`).
+1. A worker inspects `critical` and decrements its quota upon popping, up to 8 times.
+2. If `critical` is empty or its quota hits 0, the worker inspects `high` (up to 4 times), then `normal` (2 times), then `low` (1 time).
+3. If an intermediate queue is empty, its remaining quota for that round is discarded, immediately cascading down.
+4. When all quotas reach zero or all queues are empty, quotas reset to default weights.
+
+**Mathematical Guarantee**: For every 15 jobs processed under full load, exactly 1 low-priority job is guaranteed service, bounding low-priority latency even under sustained high-priority traffic.
+
+---
+
+### 6.2 Atomic Delayed-to-Ready Queue Movement
+
+Delayed jobs are held in a Redis Sorted Set (`pulse:delayed:{queue}`) scored by their target execution unix millisecond timestamp (`run_after.UnixMilli()`).
+
+To eliminate race conditions between multiple scheduler instances or dispatcher threads, the promotion of due jobs is executed via an atomic Redis Lua script:
+
+```lua
+local delayedKey = KEYS[1]
+local maxScore = ARGV[1]
+local batchLimit = tonumber(ARGV[2])
+
+local dueItems = redis.call('ZRANGEBYSCORE', delayedKey, '-inf', maxScore, 'LIMIT', 0, batchLimit)
+local result = {}
+
+for i, item in ipairs(dueItems) do
+    local removed = redis.call('ZREM', delayedKey, item)
+    if removed > 0 then
+        table.insert(result, item)
+    end
+end
+
+return result
+```
+
+Because Redis executes Lua scripts in a single thread without interleaving, this guarantees:
+- **No Duplicate Enqueue**: A job can only be popped from the delayed set once across any number of concurrent dispatchers.
+- **Atomic Read + Evict**: The item is evicted from the ZSET in the same execution cycle as the range query.
+
+---
+
+### 6.3 Stateless Cron Scheduling & Immutable History
+
+Many scheduling platforms mutate the cron definition record in-place when it fires (e.g. updating `last_run` and `run_after`). This causes several critical problems:
+- Historical attempt logs are overwritten or detached.
+- Concurrent scheduler failover can double-fire or lose track of scheduled time.
+
+**Pulse Architectural Pattern**:
+1. The cron definition in PostgreSQL acts as an immutable template.
+2. The cron parser (`robfig/cron/v3`) is used purely as a stateless function: `NextRun(expr, referenceTime)`.
+3. On each fire, the dispatcher creates a **new, concrete child job row** in PostgreSQL with:
+   - `idempotency_key = "cron:<template_id>:<scheduled_unix_sec>"`
+   - `cron_expr = nil` (the child runs once and completes)
+4. Thanks to the Phase 1 atomic idempotency CTE, even if two scheduler nodes fire at the same instant during a failover window, **only one child row can ever be created**.
+
+---
+
+### 6.4 Distributed Leader Election: Redis Leases vs. PostgreSQL Advisory Locks
+
+| Dimension | Redis Lock with TTL (`pulse:leader:scheduler`) | PostgreSQL Advisory Lock (`pg_try_advisory_lock`) |
+| :--- | :--- | :--- |
+| **Failover Detection** | Driven by TTL expiration (e.g. 3s TTL, ~1s heartbeat) | Driven by TCP session termination (OS keepalive / heartbeat) |
+| **Database Overhead** | Zero load on PostgreSQL | Adds persistent connection and catalog lock overhead |
+| **Split-Brain Risk** | Small risk during extreme clock skew or network partition without Redlock | Zero risk (ACID catalog locks inside single PostgreSQL primary) |
+| **Complexity** | Renewal ticker + atomic Lua lease verification | Connection lifecycle management |
+
+Pulse implements **Redis Lease-based Leader Election** with:
+- `SET pulse:leader:scheduler <node_id> NX PX <ttl>`
+- Renewal every `ttl / 3` using Lua:
+  ```lua
+  if redis.call("get", KEYS[1]) == ARGV[1] then
+      return redis.call("pexpire", KEYS[1], ARGV[2])
+  else
+      return 0
+  end
+  ```
+- Graceful surrender (`StepDown`) using Lua `del` on shutdown.
+- Automatic failover: Standby nodes poll every `ttl / 4`. When a leader crashes or network partitions, standbys acquire leadership within the remaining TTL duration.
+

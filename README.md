@@ -42,31 +42,28 @@
 
 ---
 
-## 🚀 Key Features (Phase 1)
+## 🚀 Key Features
 
-1. **Durable Job State & Audit History**:
-   - Backed by PostgreSQL 15+ using `pgx/v5` connection pooling.
-   - Comprehensive execution history (`job_attempts`) with timestamps, outcomes, and failure diagnostics.
-   - Quarantined Dead Letter Queue (`dead_letter_jobs`) with manual replay capabilities.
+### Phase 1 — Durable Storage, Data Model & Submission
+1. **Durable Job State & Audit History**: PostgreSQL 15+ (`pgx/v5`) storage with attempt logs and Dead Letter Queue.
+2. **Race-Condition-Free Idempotent Submission**: Atomic CTE with `ON CONFLICT DO NOTHING` in a single query.
+3. **Pure State Machine**: Monotonically guarded transitions with running job cancel semantics.
+4. **Dual Interface**: REST (`Chi v5`) and gRPC (`Protobuf v3`).
 
-2. **Race-Condition-Free Idempotent Submission**:
-   - Solves the classic *check-then-insert* race condition in distributed environments.
-   - Employs PostgreSQL atomic `ON CONFLICT (idempotency_key) DO NOTHING` in a single CTE statement.
-   - Returns `201 Created` for newly enqueued jobs and `200 OK` for duplicate submissions with the original canonical job ID.
-
-3. **Isolated Pure State Machine**:
-   - Pure, side-effect-free state transition matrix (`CanTransition`, `ValidateTransition`).
-   - Guarded states: `pending` ➔ `queued` ➔ `running` ➔ `succeeded` / `failed` / `dead_lettered` / `cancelled`.
-   - Clear semantics for cancelling jobs that are actively executing on worker nodes.
-
-4. **Dual Interface: REST + gRPC**:
-   - **REST (Chi v5)**: Standard HTTP endpoints for operator dashboards, webhooks, and administrative tools.
-   - **gRPC (Protobuf v3)**: High-performance binary transport for low-latency internal worker dispatching and service-to-service communication.
-
-5. **Production Observability**:
-   - Structured JSON logging via `zerolog` with `request_id`, `job_id`, and `worker_id` correlation fields.
-   - Prometheus metrics tracking submission rates, duration histograms, and queue depths.
-   - Pre-configured Grafana dashboard.
+### Phase 2 — Priority Queues, Delayed Jobs & Leader-Elected Scheduler
+5. **Redis-Backed Ready Queues with Starvation Avoidance**:
+   - 4 Priority tiers: `critical` (weight 8), `high` (weight 4), `normal` (weight 2), `low` (weight 1).
+   - **Weighted Round-Robin (WRR)** ensures high priority preference while mathematically eliminating starvation of lower priority workloads.
+6. **Delayed Job Execution**:
+   - Scheduled in Redis Sorted Set (`pulse:delayed:{queue}`) scored by millisecond execution timestamp.
+   - Completely invisible to workers until due.
+   - Atomic Lua script batch promotion from delayed set to ready lists prevents race conditions.
+7. **Stateless Cron Scheduling**:
+   - Parses standard cron expressions using `robfig/cron/v3` as a stateless calculator (`NextRun`).
+   - Spawns immutable, concrete child job rows with deterministic idempotency keys (`cron:<parent>:<timestamp>`).
+8. **Distributed Leader Election & Automatic Failover**:
+   - Redis distributed lease lock with TTL and periodic heartbeat renewal.
+   - Standby scheduler instances continuously monitor leadership and take over smoothly within the TTL upon leader crash.
 
 ---
 
