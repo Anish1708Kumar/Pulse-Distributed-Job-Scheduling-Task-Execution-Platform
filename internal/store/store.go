@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -30,6 +31,9 @@ type Store interface {
 
 	// UpdateJobStatus performs an atomic guarded state transition.
 	UpdateJobStatus(ctx context.Context, id uuid.UUID, from, to domain.JobStatus) error
+
+	// RecordJobRetry updates status, increments attempt_count, and sets the next run_after time.
+	RecordJobRetry(ctx context.Context, id uuid.UUID, nextRunAfter time.Time, nextStatus domain.JobStatus) error
 
 	// CreateAttempt logs a new worker execution attempt.
 	CreateAttempt(ctx context.Context, attempt *domain.Attempt) error

@@ -499,6 +499,23 @@ func (s *PostgresStore) UpdateJobStatus(ctx context.Context, id uuid.UUID, from,
 	return nil
 }
 
+// RecordJobRetry updates status, increments attempt_count, and sets the next run_after time.
+func (s *PostgresStore) RecordJobRetry(ctx context.Context, id uuid.UUID, nextRunAfter time.Time, nextStatus domain.JobStatus) error {
+	query := `
+		UPDATE jobs
+		SET status = $1, attempt_count = attempt_count + 1, run_after = $2, updated_at = NOW()
+		WHERE id = $3;
+	`
+	tag, err := s.pool.Exec(ctx, query, nextStatus.String(), nextRunAfter, id)
+	if err != nil {
+		return fmt.Errorf("recording job retry: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return domain.ErrJobNotFound
+	}
+	return nil
+}
+
 // CreateAttempt persists a worker attempt log.
 func (s *PostgresStore) CreateAttempt(ctx context.Context, attempt *domain.Attempt) error {
 	query := `

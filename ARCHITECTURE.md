@@ -263,3 +263,138 @@ Pulse implements **Redis Lease-based Leader Election** with:
 - Graceful surrender (`StepDown`) using Lua `del` on shutdown.
 - Automatic failover: Standby nodes poll every `ttl / 4`. When a leader crashes or network partitions, standbys acquire leadership within the remaining TTL duration.
 
+---
+
+## 7. Worker Pool, Leases, Heartbeats & Failure Recovery (Phase 3)
+
+### 7.1 Decoupled Puller-Executor Pipeline
+
+Pulse decouples queue consumption into two distinct tiers connected by an in-memory buffered channel:
+1. **The Puller Goroutine**: Single-threaded coordinator interacting with Redis. Inspects queues via Weighted Round-Robin, verifies per-queue concurrency limits, and claims work via atomic pop-and-lease. Pushes claimed items to `workChan`.
+2. **Executor Pool ($N$ Goroutines)**: Fixed worker goroutines consuming from `workChan`. Executes business logic handlers, runs concurrent heartbeat renewals, and executes ack/nack.
+
+```
+ [Redis Ready Lists] ---> (Puller Goroutine) ---> [Buffered workChan] ---> [Executor 1] ---> Task Handler
+                                                                     ---> [Executor 2] ---> Task Handler
+                                                                     ---> [Executor N] ---> Task Handler
+```
+
+**Benefits**:
+- **Zero Lock Contention on Redis**: $N$ executors do not fight for Redis connections; only the puller queries Redis.
+- **Natural Backpressure**: If all executors are busy, `workChan` fills up and the puller automatically blocks, preventing memory bloat.
+
+---
+
+### 7.2 Atomic Pop-and-Lease: Why Check-Then-Set Fails
+
+In distributed queue systems, naively popping from a list and then calling `SETNX` introduces fatal race conditions:
+1. **The Double-Claim Gap**: If two worker processes check queue items or pop concurrently, both can believe they won the claim before either sets a lease.
+2. **The Phantom Dropped Job**: If a worker executes `LPOP` and immediately suffers an OOM kill or network severance before executing `SETNX`, the job is removed from the queue **and has no lease**. It is lost permanently.
+
+#### The Pulse Solution:
+Pulse executes `LPOP`, lease `SET PX`, and in-flight tracking inside a single atomic Redis Lua script:
+
+```lua
+local readyKey = KEYS[1]
+local inFlightKey = KEYS[2]
+local workerId = ARGV[1]
+local leaseMs = tonumber(ARGV[2])
+
+local item = redis.call('LPOP', readyKey)
+if not item then
+    return nil
+end
+
+local decoded = cjson.decode(item)
+local jobId = decoded["id"]
+local leaseKey = "pulse:lease:" .. jobId
+
+redis.call('SET', leaseKey, workerId, 'PX', leaseMs)
+redis.call('SADD', inFlightKey, jobId)
+
+return item
+```
+
+---
+
+### 7.3 Mid-Job Failure Detection & The Lease Reaper
+
+When a worker executes a task, it holds a time-bound lease (`pulse:lease:{job_id}`) renewed every `LeaseTTL / 3`.
+
+```
+ Worker Active:    [========= Lease (30s) =========]
+ Heartbeat (10s):         [========= Lease Renewed (30s) =========]
+ Crash / SIGKILL:   X  (Heartbeats cease)
+ Lease Expiry:                                                     * (Lease vanishes)
+ Lease Reaper:                                                       -> Reclaims & Re-queues
+```
+
+#### The Lease Reaper Algorithm:
+1. The `LeaseReaper` background daemon periodically queries all tracked in-flight job IDs (`pulse:in_flight:{queue}`).
+2. For each job ID, it checks `pulse:lease:{job_id}` in Redis.
+3. If the lease key has vanished, the worker died mid-job.
+4. The reaper:
+   - Evicts the job from `in_flight` and releases any concurrency slots.
+   - Logs an execution attempt in PostgreSQL with `outcome = 'timed_out'` and `error_message = 'worker lease expired without heartbeat'`.
+   - Increments `attempt_count`.
+   - If `attempt_count < max_retries`, re-queues the task with exponential backoff and jitter.
+   - If `attempt_count >= max_retries`, quarantines the job in `dead_letter_jobs`.
+
+---
+
+### 7.4 At-Least-Once Delivery vs. The Myth of "Exactly-Once"
+
+> [!IMPORTANT]
+> **Pulse explicitly guarantees AT-LEAST-ONCE delivery, NOT exactly-once.**
+
+#### Why Exactly-Once Execution is Physically Impossible in Distributed Systems:
+Consider this unavoidable failure timeline:
+1. Worker claims job $J$.
+2. Worker executes task: `paymentGateway.ChargeCreditCard(job.Payload)`. The charge succeeds.
+3. Before the worker can call Redis to release the lease or PostgreSQL to set `status = 'succeeded'`, the worker node loses power or suffers a hardware panic.
+4. The lease expires in Redis.
+5. The `LeaseReaper` recovers the job and re-queues it.
+6. A second worker claims job $J$ and executes it again.
+
+Any distributed system claiming "exactly-once execution" across external network boundaries is either redefining terms or hiding failure modes.
+
+#### How Pulse Handles This Reality:
+1. **Durable Idempotency Keys**: Jobs submitted with an `idempotency_key` are deduplicated at ingestion, preventing duplicate submissions.
+2. **Handler-Side Idempotency**: Job payloads carry unique IDs. Handlers are encouraged to use transactional outbox tables or deduplication checks against downstream APIs.
+3. **Monotonic PostgreSQL Updates**: A late worker attempting to ack a job that was already reaped and reassigned will fail because PostgreSQL status transitions check `WHERE status = 'running'`.
+
+---
+
+### 7.5 Worker Health Registry & Graceful Draining (SIGTERM)
+
+Pulse workers register in the PostgreSQL `workers` table on boot with `status = 'active'` and refresh `last_heartbeat_at` every 5 seconds.
+
+#### Graceful Shutdown Protocol (SIGTERM):
+1. **Signal Interception**: OS `SIGTERM` / `SIGINT` signals initiate `pool.Stop()`.
+2. **State Transition**: Worker immediately updates its status to `WorkerStatusDraining` in PostgreSQL.
+3. **Puller Halt**: The puller goroutine stops claiming work from Redis and closes `workChan`.
+4. **Executor Drain**: Executor goroutines are allowed up to a configured timeout (e.g. 15s) to finish in-flight jobs and ack/nack them.
+5. **Deregistration**: Upon completion, the worker marks itself `WorkerStatusDead` and terminates cleanly.
+
+---
+
+### 7.6 Exponential Backoff with Jitter & DLQ Routing
+
+When a task fails (`nack`), Pulse applies exponential backoff with full jitter to avoid the **thundering herd problem**:
+
+$$\text{delay} = \min\left(\text{MaxDelay}, \text{BaseDelay} \times 2^{\text{attempt}-1}\right) + \text{UniformRandom}(0, \text{JitterMax})$$
+
+- If retries remain: the job is enqueued in the Redis delayed set (`pulse:delayed:{queue}`) with `score = now + delay`.
+- If retries exhausted: the job transitions to `StatusDeadLettered` in PostgreSQL and is recorded in `dead_letter_jobs` with full error diagnostic context.
+
+---
+
+### 7.7 Per-Queue Concurrency Limiting (Noisy Neighbor Protection)
+
+Pulse implements an atomic Redis counter (`pulse:concurrency:{queue}`) acting as a distributed semaphore:
+- Before claiming from a queue, the puller tests if $\text{current} < \text{maxConcurrency}$.
+- Incremented atomically inside Redis on claim.
+- Decremented on `ack`, `nack`, or `reap`.
+- Guarantees that batch queues (e.g. daily reports) cannot consume 100% of cluster worker threads, reserving capacity for high-priority streams.
+
+

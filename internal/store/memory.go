@@ -211,6 +211,22 @@ func (m *MemoryStore) UpdateJobStatus(ctx context.Context, id uuid.UUID, from, t
 	return nil
 }
 
+// RecordJobRetry updates status, increments attempt_count, and sets the next run_after time.
+func (m *MemoryStore) RecordJobRetry(ctx context.Context, id uuid.UUID, nextRunAfter time.Time, nextStatus domain.JobStatus) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	j, ok := m.jobs[id]
+	if !ok {
+		return domain.ErrJobNotFound
+	}
+	j.Status = nextStatus
+	j.AttemptCount++
+	j.RunAfter = nextRunAfter
+	j.UpdatedAt = time.Now().UTC()
+	return nil
+}
+
 // CreateAttempt records a worker attempt.
 func (m *MemoryStore) CreateAttempt(ctx context.Context, attempt *domain.Attempt) error {
 	m.mu.Lock()

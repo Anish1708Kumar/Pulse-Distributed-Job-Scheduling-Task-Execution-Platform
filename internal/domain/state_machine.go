@@ -17,7 +17,8 @@ var validTransitions = map[JobStatus]map[JobStatus]bool{
 	},
 	StatusRunning: {
 		StatusSucceeded:    true, // Worker completed successfully
-		StatusQueued:       true, // Transient failure -> retry with exponential backoff
+		StatusQueued:       true, // Transient failure -> immediate retry
+		StatusPending:      true, // Transient failure -> retry with exponential backoff delay
 		StatusFailed:       true, // Non-retryable error or retries exhausted without DLQ
 		StatusDeadLettered: true, // Retries exhausted -> quarantined in dead-letter table
 		StatusCancelled:    true, // Operator cancelled during execution (worker aborts on heartbeat)

@@ -65,6 +65,23 @@
    - Redis distributed lease lock with TTL and periodic heartbeat renewal.
    - Standby scheduler instances continuously monitor leadership and take over smoothly within the TTL upon leader crash.
 
+### Phase 3 — Worker Pool, Leases, Heartbeats & Crash Recovery
+9. **Decoupled Puller-to-Executor Worker Pool**:
+   - High-throughput concurrency with buffered work channel decoupling Redis network calls from CPU/IO-bound task execution.
+10. **Atomic Pop-and-Lease with Heartbeats**:
+    - Atomic Redis Lua script eliminates double-claims and lost jobs.
+    - Active workers renew execution leases periodically while checking PostgreSQL for cancellation signals.
+11. **Crash Fault-Tolerance & Automated Lease Reaper**:
+    - Background `LeaseReaper` automatically discovers orphaned jobs whose worker processes crashed (OOM, SIGKILL, hardware drop) and safely reclaims them.
+12. **Exponential Backoff with Full Jitter & DLQ Routing**:
+    - Avoids thundering herd stampedes by adding randomized jitter.
+    - Quarantines poison pills into `dead_letter_jobs` upon exhausting retry budgets.
+13. **Worker Registry & Graceful Draining (SIGTERM)**:
+    - Nodes register health and status in PostgreSQL (`active`, `draining`, `dead`).
+    - Draining stops pulling new jobs while allowing in-flight tasks up to a grace period to complete cleanly.
+14. **Per-Queue Concurrency Limits**:
+    - Redis-backed distributed semaphores prevent noisy neighbor queues from monopolizing worker pool capacity.
+
 ---
 
 ## 📁 Repository Structure

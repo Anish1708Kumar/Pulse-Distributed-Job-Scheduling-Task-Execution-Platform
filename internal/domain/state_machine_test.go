@@ -34,7 +34,7 @@ func TestStateTransitions(t *testing.T) {
 		{"running to failed", domain.StatusRunning, domain.StatusFailed, true},
 		{"running to dead_lettered", domain.StatusRunning, domain.StatusDeadLettered, true},
 		{"running to cancelled (interrupted)", domain.StatusRunning, domain.StatusCancelled, true},
-		{"running to pending (invalid)", domain.StatusRunning, domain.StatusPending, false},
+		{"running to pending (retry with delayed backoff)", domain.StatusRunning, domain.StatusPending, true},
 
 		// Failed transitions
 		{"failed to queued (replay)", domain.StatusFailed, domain.StatusQueued, true},
