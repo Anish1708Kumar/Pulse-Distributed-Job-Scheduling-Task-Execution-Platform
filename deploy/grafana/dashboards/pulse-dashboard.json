@@ -4,7 +4,7 @@
   },
   "editable": true,
   "fiscalYearStartMonth": 0,
-  "graphTooltip": 0,
+  "graphTooltip": 1,
   "id": null,
   "links": [],
   "liveNow": false,
@@ -12,18 +12,199 @@
     {
       "collapsed": false,
       "gridPos": {
-        "h": 8,
-        "w": 12,
+        "h": 4,
+        "w": 4,
         "x": 0,
         "y": 0
       },
       "id": 1,
-      "title": "Job Submission Rate (ops/sec)",
+      "title": "Active Workers",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "sum(pulse_worker_active) or vector(0)",
+          "legendFormat": "Active Workers"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "green", "value": 1 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 4,
+        "y": 0
+      },
+      "id": 2,
+      "title": "In-Flight Jobs",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "sum(pulse_job_in_flight) or vector(0)",
+          "legendFormat": "In-Flight"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "blue", "value": null },
+              { "color": "yellow", "value": 50 },
+              { "color": "red", "value": 100 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 8,
+        "y": 0
+      },
+      "id": 3,
+      "title": "Total Jobs Submitted",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "sum(pulse_job_submitted_total) or vector(0)",
+          "legendFormat": "Submitted"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" }
+        }
+      }
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 12,
+        "y": 0
+      },
+      "id": 4,
+      "title": "Total Jobs Succeeded",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "sum(pulse_job_succeeded_total) or vector(0)",
+          "legendFormat": "Succeeded"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 16,
+        "y": 0
+      },
+      "id": 5,
+      "title": "Total Jobs Failed",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "sum(pulse_job_failed_total) or vector(0)",
+          "legendFormat": "Failed"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 20,
+        "y": 0
+      },
+      "id": 6,
+      "title": "Dead-Lettered Jobs",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "sum(pulse_job_dead_lettered_total) or vector(0)",
+          "legendFormat": "Dead Letters"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "semi-dark-red", "value": 1 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 4
+      },
+      "id": 7,
+      "title": "Job Submission & Completion Throughput (ops/sec)",
       "type": "timeseries",
       "targets": [
         {
-          "expr": "sum(rate(pulse_job_submitted_total[1m])) by (queue, created)",
-          "legendFormat": "{{queue}} (created={{created}})"
+          "expr": "sum(rate(pulse_job_submitted_total[1m])) by (queue)",
+          "legendFormat": "Submitted ({{queue}})"
+        },
+        {
+          "expr": "sum(rate(pulse_job_succeeded_total[1m])) by (queue)",
+          "legendFormat": "Succeeded ({{queue}})"
+        },
+        {
+          "expr": "sum(rate(pulse_job_failed_total[1m])) by (queue)",
+          "legendFormat": "Failed ({{queue}})"
         }
       ]
     },
@@ -33,23 +214,112 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 0
+        "y": 4
       },
-      "id": 2,
-      "title": "Job Submission Latency (p99/p95/p50)",
+      "id": 8,
+      "title": "Retry & Dead-Letter Rates (ops/sec)",
       "type": "timeseries",
       "targets": [
         {
-          "expr": "histogram_quantile(0.99, sum(rate(pulse_job_submission_duration_seconds_bucket[1m])) by (le))",
-          "legendFormat": "p99"
+          "expr": "sum(rate(pulse_job_retried_total[1m])) by (queue)",
+          "legendFormat": "Retried ({{queue}})"
         },
         {
-          "expr": "histogram_quantile(0.95, sum(rate(pulse_job_submission_duration_seconds_bucket[1m])) by (le))",
-          "legendFormat": "p95"
+          "expr": "sum(rate(pulse_job_dead_lettered_total[1m])) by (queue)",
+          "legendFormat": "Dead-Lettered ({{queue}})"
+        }
+      ]
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 12
+      },
+      "id": 9,
+      "title": "Job Execution Latency (claim → finish)",
+      "type": "timeseries",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        }
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(pulse_job_execution_duration_seconds_bucket[1m])) by (le))",
+          "legendFormat": "p99 Execution"
         },
         {
-          "expr": "histogram_quantile(0.50, sum(rate(pulse_job_submission_duration_seconds_bucket[1m])) by (le))",
-          "legendFormat": "p50"
+          "expr": "histogram_quantile(0.95, sum(rate(pulse_job_execution_duration_seconds_bucket[1m])) by (le))",
+          "legendFormat": "p95 Execution"
+        },
+        {
+          "expr": "histogram_quantile(0.50, sum(rate(pulse_job_execution_duration_seconds_bucket[1m])) by (le))",
+          "legendFormat": "p50 Execution"
+        }
+      ]
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 12
+      },
+      "id": 10,
+      "title": "Queue Wait Time (submit → claim)",
+      "type": "timeseries",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        }
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(pulse_job_queue_wait_duration_seconds_bucket[1m])) by (le))",
+          "legendFormat": "p99 Wait"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(pulse_job_queue_wait_duration_seconds_bucket[1m])) by (le))",
+          "legendFormat": "p95 Wait"
+        },
+        {
+          "expr": "histogram_quantile(0.50, sum(rate(pulse_job_queue_wait_duration_seconds_bucket[1m])) by (le))",
+          "legendFormat": "p50 Wait"
+        }
+      ]
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 12
+      },
+      "id": 11,
+      "title": "End-to-End Latency (submit → terminal)",
+      "type": "timeseries",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        }
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(pulse_job_e2e_duration_seconds_bucket[1m])) by (le))",
+          "legendFormat": "p99 E2E"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(pulse_job_e2e_duration_seconds_bucket[1m])) by (le))",
+          "legendFormat": "p95 E2E"
+        },
+        {
+          "expr": "histogram_quantile(0.50, sum(rate(pulse_job_e2e_duration_seconds_bucket[1m])) by (le))",
+          "legendFormat": "p50 E2E"
         }
       ]
     },
@@ -59,15 +329,15 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 8
+        "y": 20
       },
-      "id": 3,
-      "title": "Queue Depth by Status",
+      "id": 12,
+      "title": "Ready Queue Depth by Priority Tier",
       "type": "timeseries",
       "targets": [
         {
           "expr": "pulse_queue_depth",
-          "legendFormat": "{{queue}} - {{status}}"
+          "legendFormat": "{{queue}} [{{priority}}]"
         }
       ]
     },
@@ -75,17 +345,39 @@
       "collapsed": false,
       "gridPos": {
         "h": 8,
-        "w": 12,
+        "w": 6,
         "x": 12,
-        "y": 8
+        "y": 20
       },
-      "id": 4,
-      "title": "Dead Letter Ingestion Rate",
+      "id": 13,
+      "title": "Delayed & In-Flight Depth",
       "type": "timeseries",
       "targets": [
         {
-          "expr": "sum(rate(pulse_dead_letter_total[1m])) by (queue)",
-          "legendFormat": "{{queue}}"
+          "expr": "pulse_queue_delayed_depth",
+          "legendFormat": "Delayed: {{queue}}"
+        },
+        {
+          "expr": "pulse_job_in_flight",
+          "legendFormat": "In-Flight: {{queue}}"
+        }
+      ]
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 18,
+        "y": 20
+      },
+      "id": 14,
+      "title": "Active Worker Nodes",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "pulse_worker_active",
+          "legendFormat": "{{worker_id}}"
         }
       ]
     }
@@ -93,7 +385,7 @@
   "refresh": "5s",
   "schemaVersion": 38,
   "style": "dark",
-  "tags": ["pulse", "distributed-systems"],
+  "tags": ["pulse", "distributed-systems", "scheduler", "queues"],
   "time": {
     "from": "now-15m",
     "to": "now"
@@ -102,5 +394,5 @@
   "timezone": "browser",
   "title": "Pulse Distributed Scheduler Overview",
   "uid": "pulse-overview",
-  "version": 1
+  "version": 2
 }

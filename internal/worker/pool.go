@@ -161,6 +161,11 @@ func (p *Pool) Start(ctx context.Context) error {
 	p.pullerWg.Add(1)
 	go p.pullerLoop(ctx)
 
+	// 5. Track active worker in Prometheus metrics
+	if p.metrics != nil {
+		p.metrics.SetActiveWorker(p.config.WorkerID, true)
+	}
+
 	return nil
 }
 
@@ -212,6 +217,10 @@ func (p *Pool) Stop(timeout time.Duration) error {
 		LastHeartbeatAt: time.Now().UTC(),
 		Status:          domain.WorkerStatusDead,
 	})
+
+	if p.metrics != nil {
+		p.metrics.SetActiveWorker(p.config.WorkerID, false)
+	}
 
 	return nil
 }
@@ -315,6 +324,13 @@ func (p *Pool) pullerLoop(ctx context.Context) {
 			_ = p.store.CreateAttempt(ctx, attempt)
 			_ = p.store.UpdateJobStatus(ctx, claimedJob.ID, domain.StatusQueued, domain.StatusRunning)
 
+			// Record queue wait time (submit -> claim) and in-flight count
+			if p.metrics != nil {
+				waitDuration := now.Sub(claimedJob.CreatedAt)
+				p.metrics.RecordQueueWaitTime(claimedJob.Queue, waitDuration)
+				p.metrics.InFlightJobsGauge.WithLabelValues(claimedJob.Queue).Inc()
+			}
+
 			item := &workItem{
 				job:       claimedJob,
 				attemptID: attemptID,
@@ -347,12 +363,15 @@ func (p *Pool) executorLoop(ctx context.Context, workerIndex int) {
 func (p *Pool) executeJob(ctx context.Context, item *workItem) {
 	job := item.job
 	qName := job.Queue
+	attemptNum := job.AttemptCount + 1
+	execStart := time.Now()
 
 	p.logger.Info().
 		Str("job_id", job.ID.String()).
+		Str("worker_id", p.config.WorkerID).
+		Int("attempt_number", attemptNum).
 		Str("queue", qName).
 		Int("priority", job.Priority).
-		Int("attempt", job.AttemptCount+1).
 		Msg("Worker claimed job. Starting execution.")
 
 	// Create cancellable context for execution
@@ -361,7 +380,7 @@ func (p *Pool) executeJob(ctx context.Context, item *workItem) {
 
 	// Start background lease renewal and cancellation heartbeat
 	hbDone := make(chan struct{})
-	go p.jobLeaseHeartbeat(execCtx, job, cancelExec, hbDone)
+	go p.jobLeaseHeartbeat(execCtx, job, attemptNum, cancelExec, hbDone)
 
 	// Look up registered task handler
 	p.handlersMu.RLock()
@@ -375,6 +394,8 @@ func (p *Pool) executeJob(ctx context.Context, item *workItem) {
 		// Default handler logs payload
 		p.logger.Info().
 			Str("job_id", job.ID.String()).
+			Str("worker_id", p.config.WorkerID).
+			Int("attempt_number", attemptNum).
 			RawJSON("payload", job.Payload).
 			Msg("Executed default job handler")
 	}
@@ -383,24 +404,32 @@ func (p *Pool) executeJob(ctx context.Context, item *workItem) {
 	cancelExec()
 	<-hbDone
 
+	execDuration := time.Since(execStart)
+	e2eDuration := time.Since(job.CreatedAt)
+
 	// Complete execution
 	if execErr == nil {
-		p.ackJob(job, item.attemptID)
+		p.ackJob(job, item.attemptID, attemptNum, execDuration, e2eDuration)
 	} else {
 		// If the worker's parent context was abruptly cancelled (simulating a crash or hard kill),
 		// the worker process is terminating and cannot cleanly nack. The lease will expire and the
 		// reaper will recover the orphaned job.
 		if ctx.Err() != nil && !p.isDraining.Load() {
+			if p.metrics != nil {
+				p.metrics.InFlightJobsGauge.WithLabelValues(job.Queue).Dec()
+			}
 			p.logger.Warn().
 				Str("job_id", job.ID.String()).
+				Str("worker_id", p.config.WorkerID).
+				Int("attempt_number", attemptNum).
 				Msg("Worker context cancelled abruptly; abandoning in-flight job to lease reaper")
 			return
 		}
-		p.nackJob(job, item.attemptID, execErr)
+		p.nackJob(job, item.attemptID, attemptNum, execErr, execDuration, e2eDuration)
 	}
 }
 
-func (p *Pool) jobLeaseHeartbeat(ctx context.Context, job *domain.Job, abortFunc context.CancelFunc, done chan struct{}) {
+func (p *Pool) jobLeaseHeartbeat(ctx context.Context, job *domain.Job, attemptNum int, abortFunc context.CancelFunc, done chan struct{}) {
 	defer close(done)
 
 	renewInterval := p.config.LeaseTTL / time.Duration(DefaultHeartbeatRatio)
@@ -417,6 +446,8 @@ func (p *Pool) jobLeaseHeartbeat(ctx context.Context, job *domain.Job, abortFunc
 			if err == nil && latestJob.Status == domain.StatusCancelled {
 				p.logger.Warn().
 					Str("job_id", job.ID.String()).
+					Str("worker_id", p.config.WorkerID).
+					Int("attempt_number", attemptNum).
 					Msg("Job cancellation observed during heartbeat! Aborting execution context.")
 				abortFunc()
 				return
@@ -427,6 +458,8 @@ func (p *Pool) jobLeaseHeartbeat(ctx context.Context, job *domain.Job, abortFunc
 			if err != nil || !renewed {
 				p.logger.Error().
 					Str("job_id", job.ID.String()).
+					Str("worker_id", p.config.WorkerID).
+					Int("attempt_number", attemptNum).
 					Msg("Lease renewal failed or lease stolen! Aborting execution context.")
 				abortFunc()
 				return
@@ -435,7 +468,7 @@ func (p *Pool) jobLeaseHeartbeat(ctx context.Context, job *domain.Job, abortFunc
 	}
 }
 
-func (p *Pool) ackJob(job *domain.Job, attemptID uuid.UUID) {
+func (p *Pool) ackJob(job *domain.Job, attemptID uuid.UUID, attemptNum int, execDuration, e2eDuration time.Duration) {
 	ctx := context.Background()
 
 	// 1. Release Redis lease and concurrency slot
@@ -451,15 +484,21 @@ func (p *Pool) ackJob(job *domain.Job, attemptID uuid.UUID) {
 	_ = p.store.UpdateJobStatus(ctx, job.ID, domain.StatusRunning, domain.StatusSucceeded)
 
 	if p.metrics != nil {
-		p.metrics.AttemptsTotal.WithLabelValues(job.Queue, "succeeded").Inc()
+		p.metrics.InFlightJobsGauge.WithLabelValues(job.Queue).Dec()
+		p.metrics.RecordJobSucceeded(job.Queue, execDuration, e2eDuration)
 	}
 
 	p.logger.Info().
 		Str("job_id", job.ID.String()).
+		Str("worker_id", p.config.WorkerID).
+		Int("attempt_number", attemptNum).
+		Str("queue", job.Queue).
+		Dur("exec_duration", execDuration).
+		Dur("e2e_duration", e2eDuration).
 		Msg("Job execution succeeded (ACK)")
 }
 
-func (p *Pool) nackJob(job *domain.Job, attemptID uuid.UUID, execErr error) {
+func (p *Pool) nackJob(job *domain.Job, attemptID uuid.UUID, attemptNum int, execErr error, execDuration, e2eDuration time.Duration) {
 	ctx := context.Background()
 
 	// 1. Release Redis lease and concurrency slot
@@ -473,7 +512,8 @@ func (p *Pool) nackJob(job *domain.Job, attemptID uuid.UUID, execErr error) {
 	_ = p.store.FinishAttempt(ctx, attemptID, domain.OutcomeFailed, &errMsg)
 
 	if p.metrics != nil {
-		p.metrics.AttemptsTotal.WithLabelValues(job.Queue, "failed").Inc()
+		p.metrics.InFlightJobsGauge.WithLabelValues(job.Queue).Dec()
+		p.metrics.RecordJobFailed(job.Queue, execDuration)
 	}
 
 	nextAttempt := job.AttemptCount + 1
@@ -491,24 +531,35 @@ func (p *Pool) nackJob(job *domain.Job, attemptID uuid.UUID, execErr error) {
 
 		_ = p.queue.EnqueueDelayed(ctx, job)
 
+		if p.metrics != nil {
+			p.metrics.RecordJobRetried(job.Queue)
+		}
+
 		p.logger.Warn().
 			Str("job_id", job.ID.String()).
-			Err(execErr).
-			Int("attempt", nextAttempt).
+			Str("worker_id", p.config.WorkerID).
+			Int("attempt_number", nextAttempt).
+			Str("queue", job.Queue).
 			Dur("backoff", backoff).
+			Dur("exec_duration", execDuration).
+			Err(execErr).
 			Msg("Job execution failed (NACK), scheduled for retry with exponential backoff")
 	} else {
 		// Max retries exceeded -> Dead Letter Queue
 		_ = p.store.MoveToDeadLetter(ctx, job.ID, fmt.Sprintf("max retries exceeded: %v", execErr))
 
 		if p.metrics != nil {
-			p.metrics.DeadLettersTotal.WithLabelValues(job.Queue).Inc()
+			p.metrics.RecordJobDeadLettered(job.Queue, e2eDuration)
 		}
 
 		p.logger.Error().
 			Str("job_id", job.ID.String()).
+			Str("worker_id", p.config.WorkerID).
+			Int("attempt_number", nextAttempt).
+			Str("queue", job.Queue).
+			Dur("exec_duration", execDuration).
+			Dur("e2e_duration", e2eDuration).
 			Err(execErr).
-			Int("attempt", nextAttempt).
 			Msg("Job exhausted max retries -> moved to dead-letter queue")
 	}
 }

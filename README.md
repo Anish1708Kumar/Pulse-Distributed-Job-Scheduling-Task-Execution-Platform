@@ -82,6 +82,18 @@
 14. **Per-Queue Concurrency Limits**:
     - Redis-backed distributed semaphores prevent noisy neighbor queues from monopolizing worker pool capacity.
 
+### Phase 4 — Observability, Metrics & Grafana Dashboard
+15. **Comprehensive Prometheus Instrumentation**:
+    - **Counters**: `pulse_job_submitted_total`, `pulse_job_succeeded_total`, `pulse_job_failed_total`, `pulse_job_retried_total`, `pulse_job_dead_lettered_total`.
+    - **Gauges**: `pulse_queue_depth` (by priority tier: critical, high, normal, low), `pulse_queue_delayed_depth`, `pulse_job_in_flight`, `pulse_worker_active`.
+    - **Histograms**: Pure execution latency (`pulse_job_execution_duration_seconds`), queue wait time (`pulse_job_queue_wait_duration_seconds`), and end-to-end turnaround (`pulse_job_e2e_duration_seconds`).
+16. **Multi-Service HTTP Endpoints**:
+    - Dedicated `/metrics` and `/healthz` endpoints on API (`:8080`), Worker (`:8081`), and Scheduler (`:8082`).
+17. **Zero-Click Grafana Provisioning**:
+    - Instant dashboard and Prometheus datasource provisioning on `docker compose up` with zero manual clicks.
+18. **Distributed Correlated Logging**:
+    - All log events in worker and scheduler paths carry correlated `job_id`, `worker_id`, `attempt_number`, and `queue`.
+
 ---
 
 ## 📁 Repository Structure
@@ -280,3 +292,78 @@ go test -v ./internal/...
 # Run integration tests against PostgreSQL (uses testcontainers-go or external Postgres)
 PULSE_TEST_POSTGRES_URL="postgres://pulse:pulse_secret_password@localhost:5432/pulse?sslmode=disable" go test -v ./test/integration/...
 ```
+
+---
+
+## 📊 Observability & Grafana Dashboard Guide
+
+Pulse ships with a production-ready observability stack wired via Docker Compose:
+- **Prometheus** (`http://localhost:9091`): Scrapes API (`:8080`), Dual Schedulers (`:8082`), and Dual Workers (`:8081`).
+- **Grafana** (`http://localhost:3000`, user: `admin`, pass: `admin`): Pre-provisioned with the **Pulse Distributed Scheduler Overview** dashboard.
+
+### 1. Key Metrics & How to Interpret Them
+
+| Metric Category | Prometheus Metric | What It Shows & How to Interpret in Production |
+| :--- | :--- | :--- |
+| **Cluster Capacity** | `sum(pulse_worker_active)` | Active worker processes. Drops indicate worker node crashes or network partitions. |
+| **Concurrency Load** | `sum(pulse_job_in_flight)` | Jobs currently being processed. If this approaches cluster max concurrency, workers are saturated. |
+| **Throughput** | `sum(rate(pulse_job_submitted_total[1m]))` | Job ingestion velocity. Partitioned by `queue` and `created` (reveals duplicate submissions). |
+| **Completion Rate** | `sum(rate(pulse_job_succeeded_total[1m]))` | Execution velocity. A drop while submission remains steady indicates processing bottlenecks. |
+| **Error Rate** | `sum(rate(pulse_job_failed_total[1m]))` | Task execution failures. Spikes indicate external API outages, bad payloads, or bug regressions. |
+| **Retries & DLQ** | `sum(rate(pulse_job_dead_lettered_total[1m]))` | Poison pills exhausting max retry attempts and landing in the Dead Letter table. |
+| **Execution Latency** | `pulse_job_execution_duration_seconds` | Pure handler execution time (claim $\rightarrow$ finish). Shows p50, p95, and p99 percentiles. |
+| **Queue Wait Time** | `pulse_job_queue_wait_duration_seconds` | Latency between submission and worker claim ($t_{\text{claim}} - t_{\text{created}}$). Spikes indicate need for horizontal worker autoscaling. |
+| **End-to-End Latency** | `pulse_job_e2e_duration_seconds` | Complete turnaround time from client submission to terminal state ($t_{\text{terminal}} - t_{\text{created}}$). |
+| **Queue Depth** | `pulse_queue_depth` | Backlog in Redis ready lists partitioned by queue and priority tier (`critical`, `high`, `normal`, `low`). |
+| **Delayed Backlog** | `pulse_queue_delayed_depth` | Jobs waiting in the Redis sorted set for their scheduled run time. |
+
+### 2. What the Pre-Built Dashboard Shows
+
+1. **Top KPI Row**: Instant visual status of cluster health (Active Workers, In-Flight Jobs, Total Submitted, Total Succeeded, Total Failed, Quarantined Dead-Letters).
+2. **Throughput Row**: Timeseries tracking submitted, succeeded, failed, retried, and dead-lettered rates side-by-side.
+3. **Latency Percentiles Row**:
+   - **Job Execution Latency (p50/p95/p99)**: Isolates slow handlers from queue delays.
+   - **Queue Wait Time (p50/p95/p99)**: Tells you how long jobs sit in Redis before a worker picks them up.
+   - **End-to-End Latency (p50/p95/p99)**: Overall SLA/SLO metric visible to end clients.
+4. **Queue Depths by Priority Row**: Demonstrates starvation avoidance in action — shows critical jobs draining fast while lower tiers make steady, weighted progress.
+5. **Worker Nodes Row**: Shows individual worker health and failover events.
+
+### 3. Demonstrating Distributed Systems Capabilities (Live Demo)
+
+#### Demo 1: Leader Election & Failover
+In `deploy/docker-compose.yml`, two scheduler instances (`scheduler-1` and `scheduler-2`) run concurrently:
+```bash
+# Observe leader election in logs
+docker compose -f deploy/docker-compose.yml logs -f scheduler-1 scheduler-2
+# One node will state: "★ Active Dispatcher started (Leader node)"
+# The other will state: "Dispatcher waiting for leader election lock..."
+
+# Kill the leader container to test automatic failover:
+docker compose -f deploy/docker-compose.yml stop scheduler-1
+
+# Observe scheduler-2 acquire leadership within 3 seconds:
+# "★ Active Dispatcher started (Leader node)"
+```
+
+#### Demo 2: Mid-Job Worker Crash & Reaper Recovery
+```bash
+# Submit a long-running job:
+curl -X POST http://localhost:8080/v1/jobs -H "Content-Type: application/json" \
+  -d '{"queue":"reports","payload":{"task":"heavy_compute"},"priority":5}'
+
+# Kill worker-1 while it is executing the job:
+docker kill pulse-worker-1
+
+# Watch the lease reaper on worker-2 discover the expired lease:
+docker compose -f deploy/docker-compose.yml logs -f worker-2
+# Output: "⚡ Detected orphaned job with expired lease! Initiating recovery."
+# "Orphaned job recovered and re-queued"
+```
+
+#### Demo 3: Correlated Log Tracing
+Every log entry carries `job_id`, `worker_id`, `attempt_number`, and `queue`:
+```bash
+# Trace a specific job through submission, scheduling, claim, and completion:
+docker compose -f deploy/docker-compose.yml logs | grep "e81e3678-b1ad-4670-8d8d-d9b8971fce32"
+```
+

@@ -9,6 +9,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/pulse-scheduler/pulse/internal/domain"
+	"github.com/pulse-scheduler/pulse/internal/metrics"
 	"github.com/pulse-scheduler/pulse/internal/queue"
 	"github.com/pulse-scheduler/pulse/internal/retry"
 	"github.com/pulse-scheduler/pulse/internal/store"
@@ -37,6 +38,7 @@ type LeaseReaper struct {
 	leaseMgr    *LeaseManager
 	limiter     *ConcurrencyLimiter
 	retryPolicy retry.Policy
+	metrics     *metrics.Metrics
 	logger      zerolog.Logger
 	config      ReaperConfig
 }
@@ -63,6 +65,11 @@ func NewLeaseReaper(
 		logger:      logger.With().Str("component", "lease_reaper").Logger(),
 		config:      cfg,
 	}
+}
+
+// SetMetrics configures a Prometheus metrics collector for reaper actions.
+func (r *LeaseReaper) SetMetrics(m *metrics.Metrics) {
+	r.metrics = m
 }
 
 // Start runs the periodic reaper scan until context is cancelled.
@@ -132,6 +139,7 @@ func (r *LeaseReaper) ReapOnce(ctx context.Context) (int, error) {
 func (r *LeaseReaper) recoverJob(ctx context.Context, queueName string, jobID uuid.UUID) error {
 	r.logger.Warn().
 		Str("job_id", jobID.String()).
+		Str("worker_id", "reaper").
 		Str("queue", queueName).
 		Msg("⚡ Detected orphaned job with expired lease! Initiating recovery.")
 
@@ -153,6 +161,7 @@ func (r *LeaseReaper) recoverJob(ctx context.Context, queueName string, jobID uu
 
 	now := time.Now().UTC()
 	errMsg := "worker lease expired without heartbeat / completion"
+	nextAttempt := job.AttemptCount + 1
 	attempt := &domain.Attempt{
 		ID:            uuid.New(),
 		JobID:         jobID,
@@ -161,12 +170,11 @@ func (r *LeaseReaper) recoverJob(ctx context.Context, queueName string, jobID uu
 		FinishedAt:    &now,
 		Outcome:       domain.OutcomeTimedOut,
 		ErrorMessage:  &errMsg,
-		AttemptNumber: job.AttemptCount + 1,
+		AttemptNumber: nextAttempt,
 		CreatedAt:     now,
 	}
 	_ = r.store.CreateAttempt(ctx, attempt)
 
-	nextAttempt := job.AttemptCount + 1
 	if r.retryPolicy.ShouldRetry(nextAttempt) {
 		backoff := r.retryPolicy.CalculateBackoff(nextAttempt)
 		nextRun := now.Add(backoff)
@@ -194,9 +202,15 @@ func (r *LeaseReaper) recoverJob(ctx context.Context, queueName string, jobID uu
 			}
 		}
 
+		if r.metrics != nil {
+			r.metrics.RecordJobRetried(job.Queue)
+		}
+
 		r.logger.Info().
 			Str("job_id", job.ID.String()).
-			Int("attempt", nextAttempt).
+			Str("worker_id", "reaper").
+			Int("attempt_number", nextAttempt).
+			Str("queue", queueName).
 			Dur("backoff", backoff).
 			Str("status", string(targetStatus)).
 			Msg("Orphaned job recovered and re-queued")
@@ -206,9 +220,15 @@ func (r *LeaseReaper) recoverJob(ctx context.Context, queueName string, jobID uu
 			return fmt.Errorf("moving orphaned job to dlq: %w", err)
 		}
 
+		if r.metrics != nil {
+			r.metrics.RecordJobDeadLettered(job.Queue, time.Since(job.CreatedAt))
+		}
+
 		r.logger.Error().
 			Str("job_id", job.ID.String()).
-			Int("attempt", nextAttempt).
+			Str("worker_id", "reaper").
+			Int("attempt_number", nextAttempt).
+			Str("queue", queueName).
 			Msg("Orphaned job exhausted retries -> quarantined in dead-letter table")
 	}
 

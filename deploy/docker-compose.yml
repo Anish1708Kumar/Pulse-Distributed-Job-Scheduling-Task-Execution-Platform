@@ -40,6 +40,7 @@ services:
       dockerfile: deploy/Dockerfile
     container_name: pulse-api
     restart: unless-stopped
+    entrypoint: ["pulse-api"]
     depends_on:
       postgres:
         condition: service_healthy
@@ -49,6 +50,7 @@ services:
       PULSE_HTTP_PORT: "8080"
       PULSE_GRPC_PORT: "9090"
       PULSE_DATABASE_URL: "postgres://pulse:pulse_secret_password@postgres:5432/pulse?sslmode=disable"
+      PULSE_REDIS_ADDR: "redis:6379"
       PULSE_MIGRATIONS_PATH: "migrations"
     ports:
       - "8080:8080" # REST API & Prometheus /metrics
@@ -58,6 +60,88 @@ services:
       interval: 10s
       timeout: 5s
       retries: 3
+
+  scheduler-1:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: pulse-scheduler-1
+    restart: unless-stopped
+    entrypoint: ["pulse-scheduler"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      PULSE_NODE_ID: "scheduler-1"
+      PULSE_DATABASE_URL: "postgres://pulse:pulse_secret_password@postgres:5432/pulse?sslmode=disable"
+      PULSE_REDIS_ADDR: "redis:6379"
+      PULSE_METRICS_PORT: "8082"
+    ports:
+      - "8082:8082"
+
+  scheduler-2:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: pulse-scheduler-2
+    restart: unless-stopped
+    entrypoint: ["pulse-scheduler"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      PULSE_NODE_ID: "scheduler-2"
+      PULSE_DATABASE_URL: "postgres://pulse:pulse_secret_password@postgres:5432/pulse?sslmode=disable"
+      PULSE_REDIS_ADDR: "redis:6379"
+      PULSE_METRICS_PORT: "8082"
+    ports:
+      - "8084:8082"
+
+  worker-1:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: pulse-worker-1
+    restart: unless-stopped
+    entrypoint: ["pulse-worker"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      PULSE_WORKER_ID: "worker-1"
+      PULSE_DATABASE_URL: "postgres://pulse:pulse_secret_password@postgres:5432/pulse?sslmode=disable"
+      PULSE_REDIS_ADDR: "redis:6379"
+      PULSE_CONCURRENCY: "10"
+      PULSE_METRICS_PORT: "8081"
+    ports:
+      - "8081:8081"
+
+  worker-2:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: pulse-worker-2
+    restart: unless-stopped
+    entrypoint: ["pulse-worker"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      PULSE_WORKER_ID: "worker-2"
+      PULSE_DATABASE_URL: "postgres://pulse:pulse_secret_password@postgres:5432/pulse?sslmode=disable"
+      PULSE_REDIS_ADDR: "redis:6379"
+      PULSE_CONCURRENCY: "10"
+      PULSE_METRICS_PORT: "8081"
+    ports:
+      - "8083:8081"
 
   prometheus:
     image: prom/prometheus:v2.53.0
@@ -80,6 +164,9 @@ services:
     ports:
       - "3000:3000"
     volumes:
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards
+      - ./grafana/dashboards:/var/lib/grafana/dashboards
       - grafana_data:/var/lib/grafana
 
 volumes:

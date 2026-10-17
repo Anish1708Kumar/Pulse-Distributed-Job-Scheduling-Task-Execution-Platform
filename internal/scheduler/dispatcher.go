@@ -106,9 +106,14 @@ func (d *Dispatcher) tick(ctx context.Context) {
 					continue
 				}
 
-				// Synchronize status transition in PostgreSQL
+				// Synchronize status transition in PostgreSQL and emit structured trace
 				for _, j := range moved {
 					_ = d.store.UpdateJobStatus(ctx, j.ID, domain.StatusPending, domain.StatusQueued)
+					d.logger.Info().
+						Str("job_id", j.ID.String()).
+						Str("queue", qName).
+						Int("attempt_number", j.AttemptCount).
+						Msg("Moved due delayed job to ready queue")
 				}
 
 				if len(moved) > 0 {
@@ -116,6 +121,17 @@ func (d *Dispatcher) tick(ctx context.Context) {
 						Str("queue", qName).
 						Int("moved_count", len(moved)).
 						Msg("Moved due jobs from delayed set to ready queue")
+				}
+
+				// Update queue depth metrics
+				if d.metrics != nil {
+					readyDepths, delayedDepth, err := d.queue.GetQueueDepth(ctx, qName)
+					if err == nil {
+						for tier, depth := range readyDepths {
+							d.metrics.SetQueueDepth(qName, tier.String(), float64(depth))
+						}
+						d.metrics.SetDelayedQueueDepth(qName, float64(delayedDepth))
+					}
 				}
 			}
 		}

@@ -397,4 +397,87 @@ Pulse implements an atomic Redis counter (`pulse:concurrency:{queue}`) acting as
 - Decremented on `ack`, `nack`, or `reap`.
 - Guarantees that batch queues (e.g. daily reports) cannot consume 100% of cluster worker threads, reserving capacity for high-priority streams.
 
+---
+
+## 8. Observability & Distributed Tracing (Phase 4)
+
+Pulse is architected for transparency: every state transition, queue movement, and task execution emits both aggregated Prometheus metrics and correlated structured log traces.
+
+```mermaid
+flowchart TD
+    subgraph ObservabilityMesh["Observability Mesh"]
+        API["pulse-api (:8080/metrics)"]
+        W1["pulse-worker-1 (:8081/metrics)"]
+        W2["pulse-worker-2 (:8081/metrics)"]
+        S1["pulse-scheduler-1 (:8082/metrics)"]
+        S2["pulse-scheduler-2 (:8082/metrics)"]
+    end
+
+    subgraph MonitoringStack["Monitoring & Visualization Stack"]
+        PROM["Prometheus 2.53+\n(:9090)"]
+        GRAF["Grafana 11+\n(:3000)"]
+        LOGS["Structured Zerolog Streams\n(Stdout / Correlated IDs)"]
+    end
+
+    API -->|Scrape| PROM
+    W1 -->|Scrape| PROM
+    W2 -->|Scrape| PROM
+    S1 -->|Scrape| PROM
+    S2 -->|Scrape| PROM
+
+    PROM -->|Zero-Click Provisioning| GRAF
+```
+
+### 8.1 Metric Catalog & Collector Semantics
+
+| Metric Name | Type | Labels | Description / Distributed Significance |
+| :--- | :--- | :--- | :--- |
+| `pulse_job_submitted_total` | Counter | `queue`, `created` | Throughput of incoming jobs. The `created` label (`true`/`false`) immediately tracks idempotency deduplication rate. |
+| `pulse_job_succeeded_total` | Counter | `queue` | Successful task execution completions (ACK). |
+| `pulse_job_failed_total` | Counter | `queue` | Task execution failures (NACK). |
+| `pulse_job_retried_total` | Counter | `queue` | Jobs scheduled for retry with exponential backoff. |
+| `pulse_job_dead_lettered_total` | Counter | `queue` | Poison pills quarantined after exhausting retry budgets. |
+| `pulse_queue_depth` | Gauge | `queue`, `priority` | Real-time ready queue depth across priority tiers (`critical`, `high`, `normal`, `low`). |
+| `pulse_queue_delayed_depth` | Gauge | `queue` | Count of jobs in the delayed sorted set awaiting execution time. |
+| `pulse_job_in_flight` | Gauge | `queue` | Total tasks actively running on worker threads. |
+| `pulse_worker_active` | Gauge | `worker_id` | Live status (1 = active, 0 = stopped) per worker node. |
+| `pulse_job_execution_duration_seconds` | Histogram | `queue` | Pure task execution latency (claim $\rightarrow$ ack/nack). Excludes queue wait time. |
+| `pulse_job_queue_wait_duration_seconds` | Histogram | `queue` | Time elapsed from submission to worker claim ($t_{\text{claim}} - t_{\text{created}}$). Measures cluster worker saturation. |
+| `pulse_job_e2e_duration_seconds` | Histogram | `queue`, `outcome` | End-to-end turnaround latency from initial submission to terminal state ($t_{\text{terminal}} - t_{\text{created}}$). |
+
+### 8.2 End-to-End Tracing with Correlated Structured Logs
+
+Every log entry across `api`, `scheduler`, and `worker` binaries carries correlated distributed identifiers:
+
+```json
+{
+  "level": "info",
+  "service": "pulse-worker",
+  "worker_id": "worker-1",
+  "job_id": "8c40b8a1-8d26-4074-94b1-9ee1f96cb950",
+  "attempt_number": 1,
+  "queue": "emails",
+  "priority": 8,
+  "time": "2026-10-17T16:00:00.123456789Z",
+  "message": "Worker claimed job. Starting execution."
+}
+```
+
+#### Diagnostic Tracing in Production / Post-Mortems:
+To trace any failure or transaction across distributed nodes:
+```bash
+# Trace a specific job across all containers
+docker compose -f deploy/docker-compose.yml logs | grep "8c40b8a1-8d26-4074-94b1-9ee1f96cb950"
+
+# Trace activity on an individual worker node
+docker compose -f deploy/docker-compose.yml logs pulse-worker-1 | grep '"level":"error"'
+```
+
+### 8.3 Zero-Click Grafana Provisioning
+The deployment directory contains declarative provisioning configurations:
+- `deploy/grafana/provisioning/datasources/prometheus.yml`: Configures Prometheus as the default datasource on container launch.
+- `deploy/grafana/provisioning/dashboards/dashboards.yml`: Automatically registers and mounts `deploy/grafana/dashboards/pulse-dashboard.json`.
+- Running `docker compose up` gives an operator instant, fully populated dashboards with zero manual import steps.
+
+
 

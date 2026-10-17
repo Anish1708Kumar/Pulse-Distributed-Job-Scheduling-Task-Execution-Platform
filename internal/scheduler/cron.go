@@ -104,8 +104,11 @@ func (c *CronEvaluator) EvaluateCronJob(ctx context.Context, template *domain.Jo
 	}
 
 	c.logger.Info().
+		Str("job_id", persistedChild.ID.String()).
 		Str("template_id", template.ID.String()).
 		Str("child_id", persistedChild.ID.String()).
+		Str("queue", template.Queue).
+		Int("attempt_number", 0).
 		Bool("created", created).
 		Time("next_run", nextRun).
 		Msg("Cron job fired, scheduled next instance")
