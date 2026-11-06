@@ -96,6 +96,11 @@ func (c *CronEvaluator) EvaluateCronJob(ctx context.Context, template *domain.Jo
 		return fmt.Errorf("persisting child cron job: %w", err)
 	}
 
+	// Advance template run_after timestamp in store so it schedules for the next occurrence
+	if err := c.store.RecordJobRetry(ctx, template.ID, nextRun, domain.StatusPending); err != nil {
+		c.logger.Error().Err(err).Str("template_id", template.ID.String()).Msg("Failed advancing cron template run_after")
+	}
+
 	// If newly created, push into Redis ready queue
 	if created && c.queue != nil {
 		if err := c.queue.EnqueueReady(ctx, persistedChild); err != nil {

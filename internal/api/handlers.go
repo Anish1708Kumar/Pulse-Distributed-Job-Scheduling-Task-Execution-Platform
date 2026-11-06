@@ -344,6 +344,12 @@ func (h *Handler) ReplayDeadLetter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if h.queue != nil {
+		if err := h.queue.EnqueueReady(r.Context(), replayedJob); err != nil {
+			h.logger.Error().Err(err).Str("job_id", idParam).Msg("failed to re-enqueue replayed dead letter job")
+		}
+	}
+
 	h.logger.Info().
 		Str("job_id", replayedJob.ID.String()).
 		Msg("Dead letter replayed back to queued state")

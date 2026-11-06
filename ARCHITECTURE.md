@@ -479,5 +479,90 @@ The deployment directory contains declarative provisioning configurations:
 - `deploy/grafana/provisioning/dashboards/dashboards.yml`: Automatically registers and mounts `deploy/grafana/dashboards/pulse-dashboard.json`.
 - Running `docker compose up` gives an operator instant, fully populated dashboards with zero manual import steps.
 
+---
+
+## 9. Interview Deep-Dive: Core Trade-Offs & Design Rationale
+
+This section provides concise, first-principles answers to common distributed systems and architectural questions asked by staff/principal engineering interviewers.
+
+### 9.1 Why Redis for Queues vs. Postgres-Only (`SELECT ... FOR UPDATE SKIP LOCKED`)?
+
+A common architecture interview question is: *"Postgres supports `SELECT ... FOR UPDATE SKIP LOCKED`. Why introduce Redis into the system instead of doing everything in PostgreSQL?"*
+
+| Dimension | Postgres-Only (`SKIP LOCKED`) | Hybrid (Postgres Durable State + Redis Queues) |
+| :--- | :--- | :--- |
+| **Throughput & IOPS** | High write amplification. Every pop, ack, and heartbeat mutates table pages and indexes, triggering WAL writes and VACUUM churn. Bottlenecks at ~1,000–5,000 ops/sec. | In-memory queues handle 100,000+ ops/sec with sub-millisecond latencies. Redis memory handles transient ready/lease states; Postgres only stores durable state transitions. |
+| **Lock Contention** | Index row-level locking under high worker concurrency causes page-level lock contention and serialization overhead in Postgres buffer pool. | Redis is single-threaded per shard; operations execute via non-blocking atomic Lua scripts with zero row lock contention. |
+| **Delayed Scheduling** | Scanning index on `(run_after, status)` causes repeated index page scans and table bloat under high throughput. | Redis Sorted Sets (`ZADD`, `ZRANGEBYSCORE`) use skip lists with $O(\log N)$ insertion and efficient range queries for millisecond-precision timers. |
+| **Failure Blast Radius** | High queue polling rates starve analytical queries, transactions, and REST reads of database connections and CPU. | Worker traffic is completely offloaded to Redis. If Redis restarts or drops, durable state remains preserved in PostgreSQL. |
+
+**The Pulse Verdict**: Postgres provides **durability, audit history, and relational integrity**, while Redis provides **high-throughput, sub-millisecond transient scheduling, priority queues, and leases**. Separating persistent state from the transit queue gives the best of both worlds.
+
+---
+
+### 9.2 Why Distributed Leader Election is Needed & How It Fails Safely
+
+#### Why exactly one dispatcher?
+Delayed jobs and cron definitions must be promoted from timing data structures into ready queues. If multiple dispatcher instances simultaneously scan and promote jobs without coordination:
+1. **Cron Duplication**: Two schedulers might both observe `now >= scheduled_time` and spawn duplicate child jobs.
+2. **Database Contention**: Multiple dispatchers running batch queries overload the database with redundant polling loops.
+
+#### How Pulse Leader Election Works:
+Pulse uses a distributed lease lock implemented via Redis:
+$$\text{SET}\;\texttt{pulse:leader:scheduler}\;\langle\text{node\_id}\rangle\;\text{NX}\;\text{PX}\;\langle\text{lease\_ttl}\rangle$$
+- The acquiring node becomes the active Leader and launches the dispatch loop.
+- A renewal goroutine refreshes the lease key every $\frac{1}{3} \times \text{TTL}$ using an atomic Lua script (`if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) end`).
+- Standby replicas continuously poll on a heartbeat loop waiting for the lock to become available.
+
+#### How It Fails Safely (Partition / Crash Semantics):
+- **Leader Crash**: If the active leader terminates or crashes, lease renewal stops. Within $\text{TTL}$ (e.g. 3 seconds), the Redis key expires naturally. A standby replica immediately acquires the lock and transitions to active Leader without manual intervention.
+- **Network Partition (Split-Brain Protection)**: If the leader is partitioned from Redis, its renewal calls fail. When its local lease window expires, the leader immediately revokes its own leadership status and stops dispatching, preventing split-brain dual-leader execution.
+- **Postgres Advisory Lock Alternative**: Pulse can alternatively utilize Postgres advisory locks (`pg_try_advisory_lock`), which ties leadership to an active TCP connection. The trade-off: Postgres advisory locks avoid a Redis dependency for coordination, but pooler connections (like PgBouncer in transaction mode) can break session-level locks. Redis lease locks provide explicit TTL guarantees independent of connection pooling.
+
+---
+
+### 9.3 At-Least-Once vs. Exactly-Once Trade-Off
+
+- **Network Reality**: In any asynchronous distributed system, network partitions and worker node crashes mid-execution make physical "exactly-once" delivery an impossible guarantee (the Two Generals' Problem).
+- **At-Least-Once Guarantee**: Pulse guarantees that every submitted job will be executed **at least once** until an explicit ACK is received.
+- **How Idempotency Achieves Effectively-Once Semantics**:
+  1. **Ingestion Level**: Atomic PostgreSQL CTE deduplicates submissions with the same idempotency key (`ON CONFLICT DO NOTHING`).
+  2. **Worker Level**: Jobs carry unique UUIDs. Worker handlers are expected to be idempotent (e.g., using SQL upserts or checking deduplication tables).
+  3. **Guarded State Transitions**: If a slow worker attempts to acknowledge a job after its lease expired and was reassigned to another node, PostgreSQL rejects the update (`WHERE status = 'running'`), ensuring attempt history is strictly audited.
+
+---
+
+### 9.4 Priority Scheduling & Weighted Round-Robin (WRR) Anti-Starvation
+
+A naive strict-priority system always pops the highest priority job available. Under heavy burst conditions (e.g., an influx of critical fraud alerts), low-priority background jobs (e.g., sending weekly summary digests) would starve indefinitely.
+
+Pulse implements **Weighted Round-Robin (WRR)** across four priority tiers:
+$$\text{Weights} = \begin{cases} 
+\text{Critical (30)}: & 8 \\ 
+\text{High (20)}: & 4 \\ 
+\text{Normal (10)}: & 2 \\ 
+\text{Low (0)}: & 1 
+\end{cases}$$
+
+- Each queue maintains active credit quotas in memory.
+- In each round, up to 8 critical jobs are drained, then up to 4 high, 2 normal, and 1 low.
+- If a higher-tier queue is empty, its remaining credit is skipped, allowing lower tiers to consume immediately without latency penalties.
+- Once all quotas are exhausted or queues drained, the quotas reset to their base weights.
+- **Mathematical Guarantee**: Low priority jobs are guaranteed at least $\frac{1}{8+4+2+1} = \frac{1}{15} \approx 6.7\%$ of total execution bandwidth under maximum saturation.
+
+---
+
+### 9.5 Horizontal Scalability: Stateless Compute Architecture
+
+All state in Pulse is externalized into durable or distributed storage:
+- **Durable State & Audit Logs**: PostgreSQL (partitioned by queue or sharded by job ID).
+- **Transient State & Ready Queues**: Redis (clustered or sharded by queue name).
+
+Because no internal state is held in Go application memory:
+1. **API Instances (`pulse-api`)**: Completely stateless. Scale horizontally behind any standard Layer 7 load balancer (e.g., NGINX, Envoy, AWS ALB).
+2. **Scheduler Instances (`pulse-scheduler`)**: Run $N \ge 2$ instances for high availability. One instance is elected active leader; standby replicas consume minimal CPU and take over immediately upon failure.
+3. **Worker Instances (`pulse-worker`)**: Scale horizontally from 1 to 100+ nodes. Workers independently claim jobs from Redis via atomic Lua pop-and-lease scripts and enforce per-queue distributed semaphores. Adding or removing worker instances requires zero cluster rebalancing.
+
+
 
 

@@ -13,31 +13,38 @@
 
 ## 📌 Architecture Overview
 
-```
-                      +---------------------------------------+
-                      |             Clients                   |
-                      |  (REST HTTP / JSON & gRPC Protobuf)   |
-                      +-------------------+-------------------+
-                                          |
-                                          v
-                      +---------------------------------------+
-                      |               pulse-api               |
-                      |   - Request Validation & Auth         |
-                      |   - Atomic Idempotency Guard (Postgres)
-                      |   - REST (Chi) & gRPC (Protobuf v3)   |
-                      |   - Prometheus Metrics & Zerolog      |
-                      +-------------------+-------------------+
-                                          |
-                     +--------------------+--------------------+
-                     |                                         |
-                     v                                         v
-       +----------------------------+            +----------------------------+
-       |   PostgreSQL 15+ (State)   |            |     Redis 7+ (Ready Queue) |
-       | - Durable Job Record       |            | - Priority Sorted Sets     |
-       | - Attempt History Log      |            | - Delayed Timers (ZSET)    |
-       | - Dead Letter Quarantines  |            | - Worker Leases (Heartbeat)|
-       | - Idempotency Ledgers      |            | - Distributed Locks        |
-       +----------------------------+            +----------------------------+
+```mermaid
+flowchart TD
+    subgraph Clients["Clients & Upstream Services"]
+        C1["External Webhooks / Admin (REST API)"] -->|HTTP / JSON| API["pulse-api (:8080)"]
+        C2["Internal Microservices (gRPC)"] -->|gRPC / Protobuf| API
+    end
+
+    subgraph StateStorage["Durable State Layer"]
+        API -->|Atomic CTE Upsert / Durable Log| PG[("PostgreSQL 15+\n(Jobs, Attempts, DLQ, Idempotency)")]
+    end
+
+    subgraph QueueBroker["In-Memory Priority & Timing Broker"]
+        API -.->|Enqueue Ready / Delayed| RZ["Redis 7+ Ready Queues\n(Lists by Priority: Critical/High/Normal/Low\n& Delayed Sorted Sets)"]
+        SCHED1["pulse-scheduler-1\n(Active Leader)"] -.->|Atomic Lua Promotion / Cron Spawn| RZ
+        SCHED2["pulse-scheduler-2\n(Standby Node)"] -.->|Standby Heartbeat Monitoring| RZ
+    end
+
+    subgraph Execution["Stateless Worker Pool"]
+        RZ -.->|Atomic Lua Pop-and-Lease| W1["Worker Node 1 (:8081)\n(Puller -> WorkChan -> Executors)"]
+        RZ -.->|Atomic Lua Pop-and-Lease| W2["Worker Node 2 (:8081)\n(Puller -> WorkChan -> Executors)"]
+        W1 -->|Log Attempts & Heartbeats| PG
+        W2 -->|Log Attempts & Heartbeats| PG
+    end
+
+    subgraph Monitoring["Observability & Diagnostics"]
+        API -->|Scrape :8080/metrics| PROM["Prometheus (:9090)"]
+        W1 -->|Scrape :8081/metrics| PROM
+        W2 -->|Scrape :8081/metrics| PROM
+        SCHED1 -->|Scrape :8082/metrics| PROM
+        SCHED2 -->|Scrape :8082/metrics| PROM
+        PROM -->|Auto Provisioned| GRAF["Grafana Dashboard (:3000)"]
+    end
 ```
 
 ---
@@ -345,25 +352,54 @@ docker compose -f deploy/docker-compose.yml stop scheduler-1
 # "★ Active Dispatcher started (Leader node)"
 ```
 
-#### Demo 2: Mid-Job Worker Crash & Reaper Recovery
+#### Demo 2: Mid-Job Worker Crash & Reaper Recovery (Proof of Zero Job Loss)
+This demo proves that killing a worker mid-execution results in zero job loss:
 ```bash
-# Submit a long-running job:
-curl -X POST http://localhost:8080/v1/jobs -H "Content-Type: application/json" \
-  -d '{"queue":"reports","payload":{"task":"heavy_compute"},"priority":5}'
+# 1. Submit a job that takes several seconds to execute:
+curl -i -X POST http://localhost:8080/v1/jobs \
+  -H "Content-Type: application/json" \
+  -d '{"queue":"reports","payload":{"task":"heavy_compute","duration_sec":10},"priority":20,"max_retries":3}'
 
-# Kill worker-1 while it is executing the job:
+# Note the returned job ID (e.g., "e81e3678-b1ad-4670-8d8d-d9b8971fce32")
+
+# 2. Check the logs to see worker-1 claim the job and acquire the lease:
+docker compose -f deploy/docker-compose.yml logs -f worker-1
+# Expected output:
+# {"level":"info","worker_id":"worker-1","job_id":"e81e...","message":"Worker claimed job. Starting execution."}
+
+# 3. Mid-execution, abruptly crash worker-1 via SIGKILL:
 docker kill pulse-worker-1
 
-# Watch the lease reaper on worker-2 discover the expired lease:
+# 4. Observe the lease reaper on surviving worker-2 detect the expired lease and recover the job:
 docker compose -f deploy/docker-compose.yml logs -f worker-2
-# Output: "⚡ Detected orphaned job with expired lease! Initiating recovery."
-# "Orphaned job recovered and re-queued"
+# Expected output:
+# {"level":"warn","message":"⚡ Detected orphaned job with expired lease! Initiating recovery.","job_id":"e81e..."}
+# {"level":"info","message":"Orphaned job recovered and re-queued","job_id":"e81e..."}
+# {"level":"info","worker_id":"worker-2","job_id":"e81e...","attempt_number":2,"message":"Worker claimed job. Starting execution."}
+# {"level":"info","worker_id":"worker-2","job_id":"e81e...","attempt_number":2,"message":"Job completed successfully"}
+
+# 5. Query the job status via REST API to verify terminal success and audit trail:
+curl -s http://localhost:8080/v1/jobs/e81e3678-b1ad-4670-8d8d-d9b8971fce32 | jq .
+# Notice:
+# - job.status: "succeeded"
+# - attempts[0]: outcome = "timed_out", worker_id = "worker-1"
+# - attempts[1]: outcome = "succeeded", worker_id = "worker-2"
 ```
 
-#### Demo 3: Correlated Log Tracing
+#### Demo 3: Automated Load & Chaos Verification
+Run the automated chaos crash suite that submits 100 jobs at sustained rate, kills `pulse-worker-1` mid-run, and verifies 100% completion:
+```bash
+# Run Go chaos verification runner
+go run test/load/chaos_runner.go -api http://localhost:8080 -n 100 -c 20 -chaos=true
+
+# Or run k6 load test for p95/p99 latency assertions:
+k6 run test/load/k6_load_test.js
+```
+
+#### Demo 4: Correlated Log Tracing
 Every log entry carries `job_id`, `worker_id`, `attempt_number`, and `queue`:
 ```bash
-# Trace a specific job through submission, scheduling, claim, and completion:
+# Trace a specific job through submission, scheduling, claim, failure, and retry:
 docker compose -f deploy/docker-compose.yml logs | grep "e81e3678-b1ad-4670-8d8d-d9b8971fce32"
 ```
 

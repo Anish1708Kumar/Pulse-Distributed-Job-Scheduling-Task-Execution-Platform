@@ -26,6 +26,6 @@ COPY --from=builder /bin/pulse-scheduler /usr/local/bin/pulse-scheduler
 COPY --from=builder /bin/pulse-worker /usr/local/bin/pulse-worker
 COPY migrations ./migrations
 
-EXPOSE 8080 9090
+EXPOSE 8080 8081 8082 9090
 
 ENTRYPOINT ["pulse-api"]
