@@ -1,0 +1,122 @@
+syntax = "proto3";
+
+package pulse.v1;
+
+option go_package = "github.com/pulse-scheduler/pulse/proto/pulse/v1;pulsev1";
+
+import "google/protobuf/timestamp.proto";
+
+// PulseService provides RPC endpoints for high-throughput, low-latency job submission,
+// state queries, and administrative operations.
+service PulseService {
+  // SubmitJob durably enqueues a new job or returns an existing one if the idempotency key matches.
+  rpc SubmitJob(SubmitJobRequest) returns (SubmitJobResponse);
+
+  // GetJob returns current job state and historical execution attempts.
+  rpc GetJob(GetJobRequest) returns (GetJobResponse);
+
+  // ListJobs provides cursor-based paginated querying of jobs filtered by queue and status.
+  rpc ListJobs(ListJobsRequest) returns (ListJobsResponse);
+
+  // CancelJob cancels a pending or queued job, or signals cancellation for a running job.
+  rpc CancelJob(CancelJobRequest) returns (CancelJobResponse);
+
+  // GetQueueStats returns aggregated queue depth, latency, and in-flight metrics.
+  rpc GetQueueStats(GetQueueStatsRequest) returns (GetQueueStatsResponse);
+
+  // ReplayDeadLetter restores a dead-lettered job back into the active queue.
+  rpc ReplayDeadLetter(ReplayDeadLetterRequest) returns (ReplayDeadLetterResponse);
+}
+
+message Job {
+  string id = 1;
+  string queue = 2;
+  bytes payload = 3;
+  int32 priority = 4;
+  string status = 5;
+  int32 max_retries = 6;
+  int32 attempt_count = 7;
+  google.protobuf.Timestamp run_after = 8;
+  optional string cron_expr = 9;
+  optional string idempotency_key = 10;
+  google.protobuf.Timestamp created_at = 11;
+  google.protobuf.Timestamp updated_at = 12;
+}
+
+message Attempt {
+  string id = 1;
+  string job_id = 2;
+  string worker_id = 3;
+  google.protobuf.Timestamp started_at = 4;
+  optional google.protobuf.Timestamp finished_at = 5;
+  string outcome = 6;
+  optional string error_message = 7;
+  int32 attempt_number = 8;
+  google.protobuf.Timestamp created_at = 9;
+}
+
+message SubmitJobRequest {
+  string queue = 1;
+  bytes payload = 2;
+  int32 priority = 3;
+  int32 max_retries = 4;
+  int64 delay_seconds = 5;
+  optional string cron_expr = 6;
+  optional string idempotency_key = 7;
+}
+
+message SubmitJobResponse {
+  Job job = 1;
+  bool created = 2; // true if new job inserted; false if deduplicated via idempotency key
+}
+
+message GetJobRequest {
+  string id = 1;
+}
+
+message GetJobResponse {
+  Job job = 1;
+  repeated Attempt attempts = 2;
+}
+
+message ListJobsRequest {
+  optional string status = 1;
+  optional string queue = 2;
+  int32 limit = 3;
+  optional string cursor = 4;
+}
+
+message ListJobsResponse {
+  repeated Job jobs = 1;
+  string next_cursor = 2;
+}
+
+message CancelJobRequest {
+  string id = 1;
+}
+
+message CancelJobResponse {
+  Job job = 1;
+  string message = 2;
+}
+
+message GetQueueStatsRequest {
+  string queue = 1;
+}
+
+message GetQueueStatsResponse {
+  string queue_name = 1;
+  int64 pending_count = 2;
+  int64 queued_count = 3;
+  int64 running_count = 4;
+  double oldest_job_age_seconds = 5;
+}
+
+message ReplayDeadLetterRequest {
+  string job_id = 1;
+}
+
+message ReplayDeadLetterResponse {
+  Job job = 1;
+  string message = 2;
+}

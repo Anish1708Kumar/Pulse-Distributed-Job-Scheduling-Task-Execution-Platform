@@ -1,0 +1,16 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: 'pulse-api'
+    static_configs:
+      - targets: ['api:8080']
+
+  - job_name: 'pulse-scheduler'
+    static_configs:
+      - targets: ['scheduler-1:8082', 'scheduler-2:8082']
+
+  - job_name: 'pulse-worker'
+    static_configs:
+      - targets: ['worker-1:8081', 'worker-2:8081']
